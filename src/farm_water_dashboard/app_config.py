@@ -4,6 +4,32 @@ from pydoover import config
 from pydoover.processor import ExtendedPermissionsConfig
 
 
+class StorageSource(config.Object):
+    name = config.String(
+        "Name",
+        default=None,
+        description="Label for this storage. Defaults to the device name.",
+    )
+    device = config.Device(
+        "Device",
+        description="Device that publishes the volume. It must also be granted in Devices above.",
+    )
+    volume_tag = config.String(
+        "Volume Tag",
+        description="Tag holding the current volume, as app_key.tag_name, e.g. analog_level_sensor_2.level_volume.",
+    )
+    full_capacity = config.Number(
+        "Full Capacity",
+        default=None,
+        description="Volume when full, in the dashboard unit. Leave blank to read it from Full Capacity Tag.",
+    )
+    full_capacity_tag = config.String(
+        "Full Capacity Tag",
+        default=None,
+        description="Tag holding the full volume, as app_key.tag_name. Used when Full Capacity is blank.",
+    )
+
+
 class FarmWaterDashboardConfig(config.Schema):
     extended_permissions = ExtendedPermissionsConfig(
         extra_fields=[
@@ -36,6 +62,16 @@ class FarmWaterDashboardConfig(config.Schema):
         "Unit",
         default="ML",
         description="Volume unit label. Must match the devices' volume tags: ML for Vega, L for Agbot and Analog Level Sensor.",
+    )
+
+    storages = config.Array(
+        "Storages",
+        element=StorageSource("Storage"),
+        description=(
+            "Optional. List storages explicitly to chart any device and volume tag, "
+            "including several on one device. When empty, every permitted device "
+            "running Vega Level Sensor, Agbot or Analog Level Sensor is shown."
+        ),
     )
 
     position = config.ApplicationPosition()

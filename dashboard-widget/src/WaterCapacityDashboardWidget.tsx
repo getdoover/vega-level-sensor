@@ -69,7 +69,7 @@ const LEVEL_SOURCES: LevelSource[] = [
 // Below this, volume / percent is too noisy to derive full capacity from.
 const MIN_PERCENT_FOR_CAPACITY = 5;
 const NO_DEVICES_HINT =
-  "Configure extended permissions for devices running Vega Level Sensor, Agbot or Analog Level Sensor.";
+  "Configure extended permissions for devices running Vega Level Sensor, Agbot or Analog Level Sensor, or list storages explicitly in the dashboard config.";
 const LEGACY_UI_VOLUME_PATH = "state.children.vegameterlastVolume";
 const STACK_COLORS = [
   "#2563eb",
@@ -134,8 +134,25 @@ interface DashboardDeploymentConfig {
       default_history_days?: number | string | null;
       title?: string | null;
       unit?: string | null;
+      storages?: unknown;
     }
   >;
+}
+
+// One row on the dashboard. Auto-detected storages are one per device (id is
+// the device id); configured storages name a device and volume tag explicitly,
+// so one device can carry several.
+interface StorageDef {
+  id: string;
+  deviceId: string;
+  device: WaterDeviceEntry | null;
+  displayName: string;
+  appKey: string | null;
+  volumePath: string | null;
+  fullCapacityPath: string | null;
+  percentPath: string | null;
+  fixedFullCapacity: number | null;
+  configured: boolean;
 }
 
 interface TagAggregate {
@@ -192,6 +209,7 @@ interface StackedCapacityData {
 
 interface DeviceRow {
   id: string;
+  deviceId: string;
   name: string;
   displayName: string;
   deviceTypeName: string | null;
@@ -276,6 +294,62 @@ function fullCapacityPathFor(install: LevelInstall | null): string | null {
 
 function percentPathFor(install: LevelInstall | null): string | null {
   return install?.source.percentTag ? `${install.appKey}.${install.source.percentTag}` : null;
+}
+
+function trimmed(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  return typeof value === "number" ? String(value) : "";
+}
+
+function autoStorages(devices: WaterDeviceEntry[]): StorageDef[] {
+  return devices.map((device) => {
+    const install = levelInstallOf(device);
+    return {
+      id: device.id,
+      deviceId: device.id,
+      device,
+      displayName: displayNameOf(device),
+      appKey: install?.appKey ?? null,
+      volumePath: capacityPathFor(install),
+      fullCapacityPath: fullCapacityPathFor(install),
+      percentPath: percentPathFor(install),
+      fixedFullCapacity: null,
+      configured: false,
+    };
+  });
+}
+
+// Storages listed in the dashboard config: any device and "app_key.tag" volume
+// tag, with full capacity given as a fixed number or another tag.
+function configuredStorages(entries: unknown, devices: WaterDeviceEntry[]): StorageDef[] {
+  if (!Array.isArray(entries)) return [];
+  const devicesById = new Map(devices.map((d) => [d.id, d]));
+  const seen = new Set<string>();
+  const out: StorageDef[] = [];
+  for (const entry of entries) {
+    if (!isRecord(entry)) continue;
+    const deviceId = trimmed(entry.device);
+    const volumePath = trimmed(entry.volume_tag);
+    if (!deviceId || !volumePath) continue;
+    const id = `${deviceId}:${volumePath}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const device = devicesById.get(deviceId) ?? null;
+    const fixed = num(entry.full_capacity);
+    out.push({
+      id,
+      deviceId,
+      device,
+      displayName: trimmed(entry.name) || (device ? displayNameOf(device) : volumePath),
+      appKey: volumePath.split(".")[0] || null,
+      volumePath,
+      fullCapacityPath: trimmed(entry.full_capacity_tag) || null,
+      percentPath: null,
+      fixedFullCapacity: fixed != null && fixed > 0 ? fixed : null,
+      configured: true,
+    });
+  }
+  return out;
 }
 
 function derivedFullCapacity(volume: number | null, percent: number | null): number | null {
@@ -489,6 +563,18 @@ function resolveCapacityNumber(source: unknown, path: string | null | undefined)
 
   const tagName = tagNameFromPath(path);
   return tagName ? num(record[tagName]) : null;
+}
+
+// Configured tags are read at exactly the path given; auto-detected ones keep
+// the looser lookup, which also accepts a bare tag name.
+function resolveStorageNumber(
+  source: unknown,
+  path: string | null | undefined,
+  exact: boolean,
+): number | null {
+  if (!exact) return resolveCapacityNumber(source, path);
+  if (!path || !isRecord(source)) return null;
+  return resolveDottedNumber(source, path) ?? num(source[path]);
 }
 
 function legacyCapacityValueFromUiState(uiState: unknown, path: string | null): number | null {
@@ -1076,7 +1162,7 @@ function DeviceQuickView({
             <h2 id="water-dialog-title" className="water-dialog-title">
               {row.displayName}
             </h2>
-            <div className="water-muted">{row.deviceTypeName || row.id}</div>
+            <div className="water-muted">{row.deviceTypeName || row.deviceId}</div>
           </div>
           <button className="water-dialog-close" type="button" onClick={onClose} aria-label="Close">
             <X size={16} />
@@ -1107,7 +1193,7 @@ function DeviceQuickView({
         />
 
         <div className="water-detail-actions">
-          <Link className="water-button water-button-primary" to={`/agent/${row.id}`} onClick={onClose}>
+          <Link className="water-button water-button-primary" to={`/agent/${row.deviceId}`} onClick={onClose}>
             <ExternalLink size={14} />
             Open device page
           </Link>
@@ -1242,24 +1328,36 @@ function WaterCapacityDashboardWidgetInner({ uiElement }: { uiElement: UiRemoteC
     agentId,
     dashboardAppKey,
   );
-  const deviceIds = useMemo(() => devices.map((d) => d.id), [devices]);
+  // Configured storages replace auto-detection; with none configured, every
+  // permitted device running a known level app gets a row.
+  const storages = useMemo<StorageDef[]>(() => {
+    const configured = configuredStorages(dashboardConfig.storages, devices);
+    return configured.length > 0 ? configured : autoStorages(devices);
+  }, [dashboardConfig.storages, devices]);
+  const deviceIds = useMemo(() => [...new Set(storages.map((s) => s.deviceId))], [storages]);
 
-  const levelInstallByDevice = useMemo<Record<string, LevelInstall>>(() => {
-    const out: Record<string, LevelInstall> = {};
-    for (const d of devices) {
-      const install = levelInstallOf(d);
-      if (install) out[d.id] = install;
+  const storagesByDevice = useMemo<Record<string, StorageDef[]>>(() => {
+    const out: Record<string, StorageDef[]> = {};
+    for (const s of storages) {
+      if (s.volumePath) (out[s.deviceId] ??= []).push(s);
     }
     return out;
-  }, [devices]);
+  }, [storages]);
 
   const fieldRoots = useMemo(
-    () => [...new Set(Object.values(levelInstallByDevice).map((i) => i.appKey))],
-    [levelInstallByDevice],
+    () => [
+      ...new Set(
+        storages
+          .flatMap((s) => [s.volumePath, s.fullCapacityPath, s.percentPath])
+          .filter((v): v is string => !!v)
+          .map((path) => path.split(".")[0]),
+      ),
+    ],
+    [storages],
   );
   const capacityFields = useMemo(
-    () => [...new Set(Object.values(levelInstallByDevice).map((i) => capacityPathFor(i)).filter((v): v is string => !!v))],
-    [levelInstallByDevice],
+    () => [...new Set(storages.map((s) => s.volumePath).filter((v): v is string => !!v))],
+    [storages],
   );
 
   const { aggregatesByAgent: allTagAggregatesByAgent, query: allTagAggregateQuery } =
@@ -1271,12 +1369,13 @@ function WaterCapacityDashboardWidgetInner({ uiElement }: { uiElement: UiRemoteC
 
   const legacyMarkerByDevice = useMemo<Record<string, LegacyMarker>>(() => {
     const out: Record<string, LegacyMarker> = {};
-    for (const device of devices) {
-      const marker = legacyMarkerFromTagData(allTagAggregatesByAgent[device.id]?.data);
-      if (marker) out[device.id] = marker;
+    for (const storage of storages) {
+      if (storage.configured) continue;
+      const marker = legacyMarkerFromTagData(allTagAggregatesByAgent[storage.deviceId]?.data);
+      if (marker) out[storage.deviceId] = marker;
     }
     return out;
-  }, [devices, allTagAggregatesByAgent]);
+  }, [storages, allTagAggregatesByAgent]);
 
   const { aggregatesByAgent, query: aggregateQuery } = useMultiAgentAggregates<TagAggregate>(
     "tag_values",
@@ -1310,10 +1409,7 @@ function WaterCapacityDashboardWidgetInner({ uiElement }: { uiElement: UiRemoteC
     [fleetTop, rangeDays],
   );
   const maxPages = Math.ceil((rangeDays * DAY_MS) / WEEK_MS) * 4;
-  const normalHistoryAgentIds = useMemo(
-    () => devices.filter((d) => levelInstallByDevice[d.id]).map((d) => d.id),
-    [devices, levelInstallByDevice],
-  );
+  const normalHistoryAgentIds = useMemo(() => Object.keys(storagesByDevice), [storagesByDevice]);
   const legacyHistoryAgentIds = useMemo(
     () => devices.filter((d) => legacyMarkerByDevice[d.id]).map((d) => d.id),
     [devices, legacyMarkerByDevice],
@@ -1346,21 +1442,22 @@ function WaterCapacityDashboardWidgetInner({ uiElement }: { uiElement: UiRemoteC
     },
   );
 
-  const messageHistoryByDevice = useMemo<Record<string, CapacityPoint[]>>(() => {
+  // Keyed by storage id: a device's message can carry several storages' tags.
+  const messageHistoryByStorage = useMemo<Record<string, CapacityPoint[]>>(() => {
     const out: Record<string, CapacityPoint[]> = {};
     for (const message of historyQuery.messages ?? []) {
-      const id = message.channel?.agent_id == null ? null : String(message.channel.agent_id);
-      if (!id) continue;
-      const path = capacityPathFor(levelInstallByDevice[id] ?? null);
-      if (!path) continue;
-      const value = resolveCapacityNumber(message.data, path);
+      const agentId = message.channel?.agent_id == null ? null : String(message.channel.agent_id);
+      if (!agentId) continue;
       const t = toEpochMs(message.timestamp) ?? timestampFromSnowflake(message.id);
-      if (value == null || t == null) continue;
-      (out[id] ??= []).push({ t, value });
+      if (t == null) continue;
+      for (const storage of storagesByDevice[agentId] ?? []) {
+        const value = resolveStorageNumber(message.data, storage.volumePath, storage.configured);
+        if (value != null) (out[storage.id] ??= []).push({ t, value });
+      }
     }
     for (const id of Object.keys(out)) out[id] = collapseRepeats(out[id].sort((a, b) => a.t - b.t));
     return out;
-  }, [historyQuery.messages, levelInstallByDevice]);
+  }, [historyQuery.messages, storagesByDevice]);
 
   const legacyMessageHistoryByDevice = useMemo<Record<string, CapacityPoint[]>>(() => {
     const out: Record<string, CapacityPoint[]> = {};
@@ -1382,38 +1479,41 @@ function WaterCapacityDashboardWidgetInner({ uiElement }: { uiElement: UiRemoteC
     return out;
   }, [legacyUiHistoryQuery.messages, legacyMarkerByDevice, legacyUiCapacityByDevice]);
 
-  const historyByDevice = useMemo<Record<string, CapacityPoint[]>>(() => {
+  const historyByStorage = useMemo<Record<string, CapacityPoint[]>>(() => {
     const out: Record<string, CapacityPoint[]> = {};
+    // Legacy devices are only ever auto-detected, where storage id == device id.
     const ids = new Set([
-      ...Object.keys(messageHistoryByDevice),
+      ...Object.keys(messageHistoryByStorage),
       ...Object.keys(legacyMessageHistoryByDevice),
     ]);
     for (const id of ids) {
-      out[id] = mergeHistory(messageHistoryByDevice[id] ?? [], legacyMessageHistoryByDevice[id] ?? []);
+      out[id] = mergeHistory(messageHistoryByStorage[id] ?? [], legacyMessageHistoryByDevice[id] ?? []);
     }
     return out;
-  }, [messageHistoryByDevice, legacyMessageHistoryByDevice]);
+  }, [messageHistoryByStorage, legacyMessageHistoryByDevice]);
 
   const rows = useMemo<DeviceRow[]>(() => {
-    return devices.map((device, index) => {
-      const levelInstall = levelInstallByDevice[device.id] ?? null;
-      const legacyMarker = legacyMarkerByDevice[device.id] ?? null;
-      const legacyUiCapacity = legacyUiCapacityByDevice[device.id];
-      const path = capacityPathFor(levelInstall);
-      const aggregate = aggregatesByAgent[device.id];
-      const uiStateAggregate = uiStateByAgent[device.id];
+    return storages.map((storage, index) => {
+      const { deviceId, device, configured } = storage;
+      const legacyMarker = configured ? null : legacyMarkerByDevice[deviceId] ?? null;
+      const legacyUiCapacity = legacyUiCapacityByDevice[deviceId];
+      const aggregate = aggregatesByAgent[deviceId];
+      const uiStateAggregate = uiStateByAgent[deviceId];
       const current =
-        resolveCapacityNumber(aggregate?.data, path) ??
+        resolveStorageNumber(aggregate?.data, storage.volumePath, configured) ??
         (legacyMarker ? legacyUiCapacity?.value ?? null : null);
-      const fullCapacityPath = fullCapacityPathFor(levelInstall);
-      // The UI-gauge fallback only applies to apps with a capacity tag (Vega);
-      // percent-based apps' gauges top out at 100%, not the tank volume.
+      // The UI-gauge fallback only applies to auto-detected apps with a
+      // capacity tag (Vega); percent-based apps' gauges top out at 100%, not
+      // the tank volume.
       const fullCapacity =
-        resolveCapacityNumber(aggregate?.data, fullCapacityPath) ??
-        derivedFullCapacity(current, resolveCapacityNumber(aggregate?.data, percentPathFor(levelInstall))) ??
-        (fullCapacityPath ? fullVolumeFromUiState(uiStateAggregate?.data, levelInstall?.appKey ?? null) : null) ??
+        storage.fixedFullCapacity ??
+        resolveStorageNumber(aggregate?.data, storage.fullCapacityPath, configured) ??
+        derivedFullCapacity(current, resolveCapacityNumber(aggregate?.data, storage.percentPath)) ??
+        (!configured && storage.fullCapacityPath
+          ? fullVolumeFromUiState(uiStateAggregate?.data, storage.appKey)
+          : null) ??
         (legacyMarker ? legacyUiCapacity?.fullCapacity ?? null : null);
-      const history = historyByDevice[device.id] ?? [];
+      const history = historyByStorage[storage.id] ?? [];
       const lastHistoryPoint = history.length ? history[history.length - 1] : null;
       const lastUpdated =
         toEpochMs(aggregate?.last_updated) ??
@@ -1426,12 +1526,13 @@ function WaterCapacityDashboardWidgetInner({ uiElement }: { uiElement: UiRemoteC
       // empty is meaningless); keep null distinct so "unknown" still shows "-".
       const rawCapacity = current ?? lastHistoryPoint?.value ?? null;
       return {
-        id: device.id,
-        name: device.name || device.id,
-        displayName: displayNameOf(device),
-        deviceTypeName: device.type?.name ?? null,
+        id: storage.id,
+        deviceId,
+        name: device?.name || deviceId,
+        displayName: storage.displayName,
+        deviceTypeName: device?.type?.name ?? null,
         chartColor: STACK_COLORS[index % STACK_COLORS.length],
-        levelAppKey: levelInstall?.appKey ?? null,
+        levelAppKey: storage.appKey,
         legacyMarkerValue: legacyMarker?.value ?? null,
         capacity: rawCapacity == null ? null : Math.max(0, rawCapacity),
         fullCapacity,
@@ -1441,13 +1542,12 @@ function WaterCapacityDashboardWidgetInner({ uiElement }: { uiElement: UiRemoteC
       };
     });
   }, [
-    devices,
-    levelInstallByDevice,
+    storages,
     legacyMarkerByDevice,
     legacyUiCapacityByDevice,
     aggregatesByAgent,
     uiStateByAgent,
-    historyByDevice,
+    historyByStorage,
     rangeDays,
   ]);
 
