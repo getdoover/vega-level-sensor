@@ -68,6 +68,10 @@ const LEVEL_SOURCES: LevelSource[] = [
 ];
 // Below this, volume / percent is too noisy to derive full capacity from.
 const MIN_PERCENT_FOR_CAPACITY = 5;
+// A gap between the window edge and the nearest reading is drawn as assumed
+// history once it exceeds the larger of these.
+const MIN_ASSUMED_GAP_MS = 6 * 3_600_000;
+const ASSUMED_GAP_FRACTION = 0.05;
 const NO_DEVICES_HINT =
   "Configure extended permissions for devices running Vega Level Sensor, Agbot or Analog Level Sensor, or list storages explicitly in the dashboard config.";
 const LEGACY_UI_VOLUME_PATH = "state.children.vegameterlastVolume";
@@ -152,6 +156,7 @@ interface StorageDef {
   fullCapacityPath: string | null;
   percentPath: string | null;
   fixedFullCapacity: number | null;
+  multiplier: number;
   configured: boolean;
 }
 
@@ -178,6 +183,8 @@ interface ChannelMessage {
 interface CapacityPoint {
   t: number;
   value: number;
+  // Not a reading: the nearest known level carried across a gap in history.
+  assumed?: boolean;
 }
 
 interface PrimitiveLeaf {
@@ -200,10 +207,11 @@ interface StackedCapacitySeries {
   key: string;
   name: string;
   color: string;
+  assumed?: boolean;
 }
 
 interface StackedCapacityData {
-  data: Array<Record<string, number | string>>;
+  data: Array<Record<string, number | string | null>>;
   series: StackedCapacitySeries[];
 }
 
@@ -221,6 +229,8 @@ interface DeviceRow {
   lastUpdated: number | null;
   history: CapacityPoint[];
   change: number | null;
+  // Why a configured storage has no reading, for display in place of the bar.
+  problem: string | null;
 }
 
 type SortKey = "name" | "capacity" | "fullCapacity" | "change" | "lastUpdated";
@@ -314,6 +324,7 @@ function autoStorages(devices: WaterDeviceEntry[]): StorageDef[] {
       fullCapacityPath: fullCapacityPathFor(install),
       percentPath: percentPathFor(install),
       fixedFullCapacity: null,
+      multiplier: 1,
       configured: false,
     };
   });
@@ -336,6 +347,7 @@ function configuredStorages(entries: unknown, devices: WaterDeviceEntry[]): Stor
     seen.add(id);
     const device = devicesById.get(deviceId) ?? null;
     const fixed = num(entry.full_capacity);
+    const multiplier = num(entry.multiplier);
     out.push({
       id,
       deviceId,
@@ -346,6 +358,7 @@ function configuredStorages(entries: unknown, devices: WaterDeviceEntry[]): Stor
       fullCapacityPath: trimmed(entry.full_capacity_tag) || null,
       percentPath: null,
       fixedFullCapacity: fixed != null && fixed > 0 ? fixed : null,
+      multiplier: multiplier != null && multiplier > 0 ? multiplier : 1,
       configured: true,
     });
   }
@@ -570,11 +583,12 @@ function resolveCapacityNumber(source: unknown, path: string | null | undefined)
 function resolveStorageNumber(
   source: unknown,
   path: string | null | undefined,
-  exact: boolean,
+  storage: StorageDef,
 ): number | null {
-  if (!exact) return resolveCapacityNumber(source, path);
+  if (!storage.configured) return resolveCapacityNumber(source, path);
   if (!path || !isRecord(source)) return null;
-  return resolveDottedNumber(source, path) ?? num(source[path]);
+  const value = resolveDottedNumber(source, path) ?? num(source[path]);
+  return value == null ? null : value * storage.multiplier;
 }
 
 function legacyCapacityValueFromUiState(uiState: unknown, path: string | null): number | null {
@@ -603,15 +617,6 @@ function timestampFromSnowflake(id: unknown): number | null {
   }
 }
 
-function capacityAt(points: CapacityPoint[], t: number): number | null {
-  let latest: CapacityPoint | null = null;
-  for (const p of points) {
-    if (p.t > t) break;
-    latest = p;
-  }
-  return latest?.value ?? null;
-}
-
 function latestChange(points: CapacityPoint[]): number | null {
   if (points.length < 2) return null;
   return points[points.length - 1].value - points[0].value;
@@ -626,12 +631,65 @@ function chartCapacity(value: number | null): number {
   return Math.max(0, value ?? 0);
 }
 
-function buildFarmSeries(rows: DeviceRow[], farmHistory: CapacityPoint[], days: number): CapacityPoint[] {
+// Latest point at or before t. Ahead of the first point it returns that first
+// point, so a series doesn't read as empty in the short lead-in before its
+// first reading (longer lead-ins are covered by assumed points).
+function pointAt(points: CapacityPoint[], t: number): CapacityPoint | null {
+  let latest: CapacityPoint | null = points[0] ?? null;
+  for (const p of points) {
+    if (p.t > t) break;
+    latest = p;
+  }
+  return latest;
+}
+
+// History over the window with gaps at either end filled by assumed points:
+// before the first reading the level is taken to be that reading (or the
+// current level when the window holds none), and after the last reading it is
+// held to now. Charts draw assumed stretches dashed. Short gaps are left alone
+// so regularly reporting storages aren't dashed at the edges.
+function paddedHistory(row: DeviceRow, days: number, pad: boolean): CapacityPoint[] {
+  const points = filterPoints(row.history, days);
+  if (!pad) return points;
+  const now = Date.now();
+  const rangeMs = Math.max(1, days) * DAY_MS;
+  const start = now - rangeMs;
+  const gap = Math.max(MIN_ASSUMED_GAP_MS, rangeMs * ASSUMED_GAP_FRACTION);
+
+  if (points.length === 0) {
+    if (row.capacity == null) return points;
+    return [
+      { t: start, value: row.capacity, assumed: true },
+      { t: now, value: row.capacity, assumed: true },
+    ];
+  }
+
+  const out: CapacityPoint[] = [];
+  const first = points[0];
+  if (first.t - start > gap) {
+    out.push({ t: start, value: first.value, assumed: true });
+    out.push({ t: first.t - 1, value: first.value, assumed: true });
+  }
+  out.push(...points);
+  const last = points[points.length - 1];
+  if (now - last.t > gap) {
+    out.push({ t: last.t + 1, value: last.value, assumed: true });
+    out.push({ t: now, value: last.value, assumed: true });
+  }
+  return out;
+}
+
+function buildFarmSeries(
+  rows: DeviceRow[],
+  farmHistory: CapacityPoint[],
+  days: number,
+  pad: boolean,
+): CapacityPoint[] {
   const configuredFarm = filterPoints(farmHistory, days);
   if (configuredFarm.length > 0) return configuredFarm;
 
   const histories = rows
-    .map((r) => filterPoints(r.history, days))
+    .map((r) => paddedHistory(r, days, pad))
     .filter((h) => h.length > 0);
   if (histories.length === 0) return [];
 
@@ -641,20 +699,32 @@ function buildFarmSeries(rows: DeviceRow[], farmHistory: CapacityPoint[], days: 
   return timestamps.map((t) => {
     let total = 0;
     for (const h of histories) {
-      total += chartCapacity(capacityAt(h, t));
+      total += chartCapacity(pointAt(h, t)?.value ?? null);
     }
     return { t, value: total };
   });
 }
 
-function buildStackedFarmData(rows: DeviceRow[], days: number): StackedCapacityData {
+// With splitAssumed, each storage's assumed stretches go to a second series
+// (same stack, drawn dashed) and the two are null wherever the other applies.
+// Without it, assumed and real values share one series (used for export).
+function buildStackedFarmData(
+  rows: DeviceRow[],
+  days: number,
+  { pad = true, splitAssumed = false }: { pad?: boolean; splitAssumed?: boolean } = {},
+): StackedCapacityData {
   const seriesRows = rows
-    .map((row, index) => ({
-      key: `device_${index}`,
-      name: row.displayName,
-      color: row.chartColor,
-      history: filterPoints(row.history, days),
-    }))
+    .map((row, index) => {
+      const history = paddedHistory(row, days, pad);
+      return {
+        key: `device_${index}`,
+        assumedKey: `device_${index}_assumed`,
+        name: row.displayName,
+        color: row.chartColor,
+        history,
+        hasAssumed: splitAssumed && history.some((p) => p.assumed),
+      };
+    })
     .filter((row) => row.history.length > 0);
 
   if (seriesRows.length === 0) return { data: [], series: [] };
@@ -664,19 +734,32 @@ function buildStackedFarmData(rows: DeviceRow[], days: number): StackedCapacityD
   );
 
   const data = timestamps.map((t) => {
-    const point: Record<string, number | string> = {
+    const point: Record<string, number | string | null> = {
       t,
       label: dayjs(t).format("D MMM HH:mm"),
     };
     for (const row of seriesRows) {
-      point[row.key] = chartCapacity(capacityAt(row.history, t));
+      const latest = pointAt(row.history, t);
+      const value = chartCapacity(latest?.value ?? null);
+      if (!row.hasAssumed) {
+        point[row.key] = value;
+      } else if (latest?.assumed) {
+        point[row.key] = null;
+        point[row.assumedKey] = value;
+      } else {
+        point[row.key] = value;
+        point[row.assumedKey] = null;
+      }
     }
     return point;
   });
 
   return {
     data,
-    series: seriesRows.map(({ key, name, color }) => ({ key, name, color })),
+    series: seriesRows.flatMap(({ key, assumedKey, name, color, hasAssumed }) => [
+      { key, name, color },
+      ...(hasAssumed ? [{ key: assumedKey, name: `${name} (assumed)`, color, assumed: true }] : []),
+    ]),
   };
 }
 
@@ -811,15 +894,20 @@ function CapacityChart({
   const data = points.map((p) => ({
     t: p.t,
     label: dayjs(p.t).format("D MMM HH:mm"),
-    value: p.value,
+    value: p.assumed ? null : p.value,
+    assumedValue: p.assumed ? p.value : null,
   }));
+  const readings = points.filter((p) => !p.assumed).length;
+  const hasAssumed = readings < points.length;
   const { unit } = useContext(LabelsContext);
 
   return (
     <div className="water-panel">
       <div className="water-panel-header">
         <span className="water-panel-title">{title}</span>
-        <span className="water-muted">{points.length} points</span>
+        <span className="water-muted">
+          {readings} points{hasAssumed ? " · dashed = assumed, no readings" : ""}
+        </span>
       </div>
       <div className="water-chart">
         {data.length === 0 ? (
@@ -844,7 +932,7 @@ function CapacityChart({
               />
               <Tooltip
                 labelFormatter={(label) => dayjs(Number(label)).format("ddd, LLL")}
-                formatter={(value) => [fmtCapacity(num(value), unit), "Capacity"]}
+                formatter={(value, name) => [fmtCapacity(num(value), unit), name]}
                 contentStyle={{
                   background: "var(--popover)",
                   border: "1px solid var(--border)",
@@ -862,6 +950,19 @@ function CapacityChart({
                 strokeWidth={2}
                 type="monotone"
               />
+              {hasAssumed && (
+                <Line
+                  dataKey="assumedValue"
+                  dot={false}
+                  isAnimationActive={false}
+                  name="Assumed"
+                  stroke="var(--primary)"
+                  strokeDasharray="5 4"
+                  strokeOpacity={0.7}
+                  strokeWidth={2}
+                  type="linear"
+                />
+              )}
             </LineChart>
           </ResponsiveContainer>
         )}
@@ -889,7 +990,12 @@ function FarmCapacityChart({
   emptyLabel: string;
   loading: boolean;
 }) {
-  const { data, series } = useMemo(() => buildStackedFarmData(rows, days), [rows, days]);
+  // Gaps are only filled once history has loaded, so a part-loaded range isn't
+  // drawn as assumed.
+  const { data, series } = useMemo(
+    () => buildStackedFarmData(rows, days, { pad: !loading, splitAssumed: true }),
+    [rows, days, loading],
+  );
   const { unit } = useContext(LabelsContext);
 
   const totalFullCapacity = useMemo(() => {
@@ -1005,11 +1111,12 @@ function FarmCapacityChart({
                   key={item.key}
                   dataKey={item.key}
                   fill={item.color}
-                  fillOpacity={0.62}
+                  fillOpacity={item.assumed ? 0.25 : 0.62}
                   isAnimationActive={false}
                   name={item.name}
                   stackId="capacity"
                   stroke={item.color}
+                  strokeDasharray={item.assumed ? "5 4" : undefined}
                   strokeWidth={1.5}
                   type="monotone"
                 />
@@ -1115,7 +1222,13 @@ function DeviceTable({
                       <span className="water-device-color" style={{ backgroundColor: row.chartColor }} aria-hidden="true" />
                       <span className="water-device-name">
                         <strong title={row.displayName}>{row.displayName}</strong>
-                        <FillBar value={row.capacity} full={row.fullCapacity} color={row.chartColor} />
+                        {row.problem ? (
+                          <span className="water-problem" title={row.problem}>
+                            {row.problem}
+                          </span>
+                        ) : (
+                          <FillBar value={row.capacity} full={row.fullCapacity} color={row.chartColor} />
+                        )}
                       </span>
                     </span>
                   </td>
@@ -1144,10 +1257,12 @@ function DeviceTable({
 function DeviceQuickView({
   row,
   days,
+  historyLoading,
   onClose,
 }: {
   row: DeviceRow | null;
   days: number;
+  historyLoading: boolean;
   onClose: () => void;
 }) {
   const { unit } = useContext(LabelsContext);
@@ -1188,8 +1303,8 @@ function DeviceQuickView({
 
         <CapacityChart
           title={`${row.displayName} Capacity`}
-          points={filterPoints(row.history, days)}
-          emptyLabel="No capacity history for this storage yet."
+          points={paddedHistory(row, days, !historyLoading)}
+          emptyLabel={row.problem ?? "No capacity history for this storage yet."}
         />
 
         <div className="water-detail-actions">
@@ -1451,7 +1566,7 @@ function WaterCapacityDashboardWidgetInner({ uiElement }: { uiElement: UiRemoteC
       const t = toEpochMs(message.timestamp) ?? timestampFromSnowflake(message.id);
       if (t == null) continue;
       for (const storage of storagesByDevice[agentId] ?? []) {
-        const value = resolveStorageNumber(message.data, storage.volumePath, storage.configured);
+        const value = resolveStorageNumber(message.data, storage.volumePath, storage);
         if (value != null) (out[storage.id] ??= []).push({ t, value });
       }
     }
@@ -1500,14 +1615,14 @@ function WaterCapacityDashboardWidgetInner({ uiElement }: { uiElement: UiRemoteC
       const aggregate = aggregatesByAgent[deviceId];
       const uiStateAggregate = uiStateByAgent[deviceId];
       const current =
-        resolveStorageNumber(aggregate?.data, storage.volumePath, configured) ??
+        resolveStorageNumber(aggregate?.data, storage.volumePath, storage) ??
         (legacyMarker ? legacyUiCapacity?.value ?? null : null);
       // The UI-gauge fallback only applies to auto-detected apps with a
       // capacity tag (Vega); percent-based apps' gauges top out at 100%, not
       // the tank volume.
       const fullCapacity =
         storage.fixedFullCapacity ??
-        resolveStorageNumber(aggregate?.data, storage.fullCapacityPath, configured) ??
+        resolveStorageNumber(aggregate?.data, storage.fullCapacityPath, storage) ??
         derivedFullCapacity(current, resolveCapacityNumber(aggregate?.data, storage.percentPath)) ??
         (!configured && storage.fullCapacityPath
           ? fullVolumeFromUiState(uiStateAggregate?.data, storage.appKey)
@@ -1525,6 +1640,14 @@ function WaterCapacityDashboardWidgetInner({ uiElement }: { uiElement: UiRemoteC
       // Current level is a stored volume, so floor it at zero (a reading below
       // empty is meaningless); keep null distinct so "unknown" still shows "-".
       const rawCapacity = current ?? lastHistoryPoint?.value ?? null;
+      // Configured storages fail silently otherwise: say whether the device
+      // isn't readable or the tag path holds nothing.
+      const problem =
+        !configured || rawCapacity != null
+          ? null
+          : device == null
+            ? "Device not permitted: add it under Devices in the dashboard config"
+            : `No value at ${storage.volumePath}`;
       return {
         id: storage.id,
         deviceId,
@@ -1539,6 +1662,7 @@ function WaterCapacityDashboardWidgetInner({ uiElement }: { uiElement: UiRemoteC
         lastUpdated,
         history,
         change: latestChange(filterPoints(history, rangeDays)),
+        problem,
       };
     });
   }, [
@@ -1552,8 +1676,8 @@ function WaterCapacityDashboardWidgetInner({ uiElement }: { uiElement: UiRemoteC
   ]);
 
   const farmSeries = useMemo(
-    () => buildFarmSeries(rows, [], rangeDays),
-    [rows, rangeDays],
+    () => buildFarmSeries(rows, [], rangeDays, !historyLoading),
+    [rows, rangeDays, historyLoading],
   );
 
   const [sortKey, setSortKey] = useState<SortKey>("fullCapacity");
@@ -1657,7 +1781,12 @@ function WaterCapacityDashboardWidgetInner({ uiElement }: { uiElement: UiRemoteC
           onOpen={openDetail}
         />
 
-        <DeviceQuickView row={detailRow} days={rangeDays} onClose={closeDetail} />
+        <DeviceQuickView
+          row={detailRow}
+          days={rangeDays}
+          historyLoading={historyLoading}
+          onClose={closeDetail}
+        />
 
         {fullscreen && (
           <FullscreenDialog

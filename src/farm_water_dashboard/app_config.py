@@ -28,6 +28,14 @@ class StorageSource(config.Object):
         default=None,
         description="Tag holding the full volume, as app_key.tag_name. Used when Full Capacity is blank.",
     )
+    multiplier = config.Number(
+        "Multiplier",
+        default=1.0,
+        description=(
+            "Scales the tag values into the dashboard unit, e.g. 0.000001 for a tag in L "
+            "on an ML dashboard. Not applied to Full Capacity."
+        ),
+    )
 
 
 class FarmWaterDashboardConfig(config.Schema):
@@ -67,6 +75,7 @@ class FarmWaterDashboardConfig(config.Schema):
     storages = config.Array(
         "Storages",
         element=StorageSource("Storage"),
+        default=[],
         description=(
             "Optional. List storages explicitly to chart any device and volume tag, "
             "including several on one device. When empty, every permitted device "

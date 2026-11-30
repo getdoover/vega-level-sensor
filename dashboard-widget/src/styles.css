@@ -265,6 +265,11 @@
   color: #b45309;
 }
 
+.water-problem {
+  color: #b45309;
+  font-size: 12px;
+}
+
 .water-empty {
   color: var(--muted-foreground);
   padding: 28px 10px;
